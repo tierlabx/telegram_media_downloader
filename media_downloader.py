@@ -8,6 +8,7 @@ from typing import List, Optional, Tuple, Union
 
 import pyrogram
 from loguru import logger
+from pyrogram.file_id import FileId
 from pyrogram.types import Audio, Document, Photo, Video, VideoNote, Voice
 from rich.logging import RichHandler
 
@@ -51,6 +52,8 @@ RETRY_TIME_OUT = 3
 DOWNLOAD_MAX_RETRY = 5
 # 单个文件的总尝试次数上限，防止无限重试
 DOWNLOAD_MAX_ATTEMPT = 50
+# get_file 的分块大小，续传 offset 以该值为单位
+DOWNLOAD_CHUNK_SIZE = 1024 * 1024
 
 logging.getLogger("pyrogram.session.session").addFilter(LogFilter())
 logging.getLogger("pyrogram.client").addFilter(LogFilter())
@@ -123,6 +126,81 @@ def _get_file_size(file_path: str) -> int:
         return os.path.getsize(file_path)
     except OSError:
         return 0
+
+
+async def _download_to_temp(
+    client: pyrogram.client.Client,
+    message: pyrogram.types.Message,
+    media_type: str,
+    temp_file_name: str,
+    media_size: int,
+    progress=None,
+    progress_args: tuple = (),
+) -> str:
+    """Download media into a temp file with resume support.
+
+    pyrogram 自带的 ``download_media`` 每次都用 ``"wb"`` 打开临时文件，
+    且捕获异常后会直接 ``os.remove`` 临时文件，所以每次重试都是从 0 开始。
+    这里改用底层的 ``client.get_file`` 自己分块拉取，以 ``"ab"`` 追加写入，
+    异常时保留已下载的字节，下次调用从断点继续。
+
+    Parameters
+    ----------
+    client: pyrogram.client.Client
+        Client to interact with Telegram APIs.
+    message: pyrogram.types.Message
+        Message that holds the media.
+    media_type: str
+        Media attribute name, e.g. ``video``/``document``.
+    temp_file_name: str
+        Temp file path that keeps partial data between retries.
+    media_size: int
+        Expected total size, used for progress reporting.
+    progress: callable
+        Progress callback, called as ``progress(current, total, *progress_args)``.
+    progress_args: tuple
+        Extra args passed to the progress callback.
+
+    Returns
+    -------
+    str
+        Path of the temp file holding the downloaded data.
+    """
+    media = getattr(message, media_type, None)
+    if media is None:
+        raise ValueError(f"message has no {media_type}")
+
+    # 每次重新解析 file_id：message 被 refetch 之后 file_reference 才是新的
+    file_id_obj = FileId.decode(media.file_id)
+
+    directory = os.path.dirname(temp_file_name)
+    if directory:
+        os.makedirs(directory, exist_ok=True)
+
+    # get_file 的 offset 单位是 chunk 而不是字节，所以向下取整到完整块，
+    # 并把文件截断到该边界，避免半块数据导致后续内容错位。
+    offset = 0
+    existing = _get_file_size(temp_file_name)
+    if existing > 0:
+        offset = existing // DOWNLOAD_CHUNK_SIZE
+        resume_bytes = offset * DOWNLOAD_CHUNK_SIZE
+        if resume_bytes != existing:
+            with open(temp_file_name, "r+b") as file:
+                file.truncate(resume_bytes)
+
+    mode = "ab" if offset else "wb"
+    with open(temp_file_name, mode) as file:
+        async for chunk in client.get_file(
+            file_id_obj,
+            media_size,
+            0,
+            offset,
+            progress,
+            progress_args,
+        ):
+            file.write(chunk)
+
+    return temp_file_name
 
 
 def _remove_file(file_path: str):
@@ -430,6 +508,7 @@ async def download_media(
 
     file_name: str = ""
     ui_file_name: str = ""
+    media_type: str = ""
     task_start_time: float = time.time()
     media_size = 0
     _media = None
@@ -442,6 +521,7 @@ async def download_media(
             file_name, temp_file_name, file_format = await _get_media_meta(
                 node.chat_id, message, _media, _type
             )
+            media_type = _type
             media_size = getattr(_media, "file_size", 0) or 0
 
             ui_file_name = file_name
@@ -494,11 +574,14 @@ async def download_media(
         attempt += 1
         size_before = _get_file_size(temp_file_name)
         try:
-            temp_download_path = await client.download_media(
+            temp_download_path = await _download_to_temp(
+                client,
                 message,
-                file_name=temp_file_name,
-                progress=update_download_status,
-                progress_args=(
+                media_type,
+                temp_file_name,
+                media_size,
+                update_download_status,
+                (
                     message_id,
                     ui_file_name,
                     task_start_time,
