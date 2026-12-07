@@ -20,6 +20,8 @@ _total_download_speed: int = 0
 _total_download_size: int = 0
 _last_download_time: float = time.time()
 _download_state: DownloadState = DownloadState.Downloading
+# 每个会话最多保留多少条下载记录（避免长时间运行内存与页面数据无限增长）
+_MAX_RECORD_PER_CHAT = 2000
 
 
 def get_download_result() -> dict:
@@ -82,6 +84,12 @@ async def update_download_status(
         ]
         end_time = _download_result[chat_id][message_id]["end_time"]
 
+        if down_byte < last_download_byte:
+            # 断点续传/重新下载，进度归零，避免出现负的下载速度
+            last_download_byte = 0
+            each_second_total_download = 0
+            download_speed = 0
+
         _total_download_size += down_byte - last_download_byte
         each_second_total_download += down_byte - last_download_byte
 
@@ -111,6 +119,13 @@ async def update_download_status(
             "task_id": node.task_id,
         }
         _total_download_size += down_byte
+
+    # 控制记录数量，淘汰最早的记录
+    while len(_download_result[chat_id]) > _MAX_RECORD_PER_CHAT:
+        oldest_key = next(iter(_download_result[chat_id]))
+        if oldest_key == message_id:
+            break
+        _download_result[chat_id].pop(oldest_key, None)
 
     if cur_time - _last_download_time >= 1.0:
         # update speed

@@ -147,10 +147,11 @@ def index():
 @login_required
 def get_download_speed():
     """Get download speed"""
-    return (
-        '{ "download_speed" : "'
-        + format_byte(get_total_download_speed())
-        + '/s" , "upload_speed" : "0.00 B/s" } '
+    return jsonify(
+        {
+            "download_speed": format_byte(get_total_download_speed()) + "/s",
+            "upload_speed": "0.00 B/s",
+        }
     )
 
 
@@ -182,41 +183,40 @@ def get_app_version():
 def get_download_list():
     """get download list"""
     if request.args.get("already_down") is None:
-        return "[]"
+        return jsonify([])
 
     already_down = request.args.get("already_down") == "true"
 
     download_result = get_download_result()
-    result = "["
-    for chat_id, messages in download_result.items():
-        for idx, value in messages.items():
-            is_already_down = value["down_byte"] == value["total_size"]
+    result = []
+    for chat_id, messages in list(download_result.items()):
+        for message_id, value in list(messages.items()):
+            total_size = value.get("total_size") or 0
+            down_byte = value.get("down_byte") or 0
+
+            # total_size 为 0 时不能做除法（会出现 ZeroDivisionError）
+            if total_size > 0:
+                progress = round(down_byte / total_size * 100, 1)
+                is_already_down = down_byte >= total_size
+            else:
+                progress = 0
+                is_already_down = False
 
             if already_down and not is_already_down:
                 continue
 
-            if result != "[":
-                result += ","
-            download_speed = format_byte(value["download_speed"]) + "/s"
-            result += (
-                '{ "chat":"'
-                + f"{chat_id}"
-                + '", "id":"'
-                + f"{idx}"
-                + '", "filename":"'
-                + os.path.basename(value["file_name"])
-                + '", "total_size":"'
-                + f'{format_byte(value["total_size"])}'
-                + '" ,"download_progress":"'
-            )
-            result += (
-                f'{round(value["down_byte"] / value["total_size"] * 100, 1)}'
-                + '" ,"download_speed":"'
-                + download_speed
-                + '" ,"save_path":"'
-                + value["file_name"].replace("\\", "/")
-                + '"}'
+            file_name = value.get("file_name") or ""
+            result.append(
+                {
+                    "chat": chat_id,
+                    "id": message_id,
+                    "filename": os.path.basename(file_name),
+                    "total_size": format_byte(total_size),
+                    "download_progress": progress,
+                    "download_speed": format_byte(value.get("download_speed") or 0)
+                    + "/s",
+                    "save_path": file_name.replace("\\", "/"),
+                }
             )
 
-    result += "]"
-    return result
+    return jsonify(result)

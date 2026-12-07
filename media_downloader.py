@@ -47,6 +47,10 @@ app = Application(CONFIG_NAME, DATA_FILE_NAME, APPLICATION_NAME)
 
 queue: asyncio.Queue = asyncio.Queue()
 RETRY_TIME_OUT = 3
+# 连续无进展的失败次数上限（有进展会清零，用于大文件断点续传）
+DOWNLOAD_MAX_RETRY = 5
+# 单个文件的总尝试次数上限，防止无限重试
+DOWNLOAD_MAX_ATTEMPT = 50
 
 logging.getLogger("pyrogram.session.session").addFilter(LogFilter())
 logging.getLogger("pyrogram.client").addFilter(LogFilter())
@@ -54,7 +58,7 @@ logging.getLogger("pyrogram.client").addFilter(LogFilter())
 logging.getLogger("pyrogram").setLevel(logging.WARNING)
 
 
-def _check_download_finish(media_size: int, download_path: str, ui_file_name: str):
+def _check_download_finish(media_size: int, download_path: str, ui_file_name: str) -> bool:
     """Check download task if finish
 
     Parameters
@@ -66,18 +70,33 @@ def _check_download_finish(media_size: int, download_path: str, ui_file_name: st
     ui_file_name: str
         Really show file name
 
+    Returns
+    -------
+    bool
+        True if the downloaded file size matches the expected size
     """
-    download_size = os.path.getsize(download_path)
+    try:
+        download_size = os.path.getsize(download_path)
+    except OSError:
+        download_size = 0
+
+    if not media_size:
+        logger.warning(
+            f"{_t('Media size is unknown, skip size check')}: {ui_file_name}"
+        )
+        return True
+
     if media_size == download_size:
         logger.success(f"{_t('Successfully downloaded')} - {ui_file_name}")
-    else:
-        logger.warning(
-            f"{_t('Media downloaded with wrong size')}: "
-            f"{download_size}, {_t('actual')}: "
-            f"{media_size}, {_t('file name')}: {ui_file_name}"
-        )
-        os.remove(download_path)
-        raise pyrogram.errors.exceptions.bad_request_400.BadRequest()
+        return True
+
+    logger.warning(
+        f"{_t('Media downloaded with wrong size')}: "
+        f"{_t('downloaded')}: {download_size}, "
+        f"{_t('expected')}: {media_size}, "
+        f"{_t('file name')}: {ui_file_name}"
+    )
+    return False
 
 
 def _move_to_download_path(temp_download_path: str, download_path: str):
@@ -98,21 +117,21 @@ def _move_to_download_path(temp_download_path: str, download_path: str):
     shutil.move(temp_download_path, download_path)
 
 
-def _check_timeout(retry: int, _: int):
-    """Check if message download timeout, then add message id into failed_ids
+def _get_file_size(file_path: str) -> int:
+    """Get file size safely, return 0 if the file does not exist."""
+    try:
+        return os.path.getsize(file_path)
+    except OSError:
+        return 0
 
-    Parameters
-    ----------
-    retry: int
-        Retry download message times
 
-    message_id: int
-        Try to download message 's id
-
-    """
-    if retry == 2:
-        return True
-    return False
+def _remove_file(file_path: str):
+    """Remove file safely."""
+    try:
+        if file_path and os.path.exists(file_path):
+            os.remove(file_path)
+    except OSError as e:
+        logger.warning(f"remove file error: {file_path}, {e}")
 
 
 def _can_download(_type: str, file_formats: dict, file_format: Optional[str]) -> bool:
@@ -331,7 +350,7 @@ async def download_task(
 
     node.download_status[message.id] = download_status
 
-    file_size = os.path.getsize(file_name) if file_name else 0
+    file_size = _get_file_size(file_name) if file_name else 0
 
     await upload_telegram_chat(
         client,
@@ -423,24 +442,31 @@ async def download_media(
             file_name, temp_file_name, file_format = await _get_media_meta(
                 node.chat_id, message, _media, _type
             )
-            media_size = getattr(_media, "file_size", 0)
+            media_size = getattr(_media, "file_size", 0) or 0
 
             ui_file_name = file_name
             if app.hide_file_name:
                 ui_file_name = f"****{os.path.splitext(file_name)[-1]}"
 
-            if _can_download(_type, file_formats, file_format):
-                if _is_exist(file_name):
-                    file_size = os.path.getsize(file_name)
-                    if file_size or file_size == media_size:
-                        logger.info(
-                            f"id={message.id} {ui_file_name} "
-                            f"{_t('already download,download skipped')}.\n"
-                        )
-
-                        return DownloadStatus.SkipDownload, None
-            else:
+            if not _can_download(_type, file_formats, file_format):
                 return DownloadStatus.SkipDownload, None
+
+            if _is_exist(file_name):
+                file_size = _get_file_size(file_name)
+                if not media_size or file_size == media_size:
+                    logger.info(
+                        f"id={message.id} {ui_file_name} "
+                        f"{_t('already download,download skipped')}.\n"
+                    )
+                    return DownloadStatus.SkipDownload, None
+
+                # 已存在但大小不一致：说明上次是残文件，删掉重新下载
+                logger.warning(
+                    f"id={message.id} {ui_file_name} "
+                    f"{_t('file exists but size mismatch, re-download')}: "
+                    f"{file_size}/{media_size}"
+                )
+                _remove_file(file_name)
 
             break
     except Exception as e:
@@ -455,7 +481,18 @@ async def download_media(
 
     message_id = message.id
 
-    for retry in range(3):
+    # 大文件下载：只要还在续传（文件在变大）就继续重试，避免一次超时直接判失败。
+    # consecutive_failures 连续无进展失败次数，attempt 总尝试次数（防止死循环）。
+    consecutive_failures = 0
+    attempt = 0
+
+    while (
+        consecutive_failures < DOWNLOAD_MAX_RETRY
+        and attempt < DOWNLOAD_MAX_ATTEMPT
+        and not node.is_stop_transmission
+    ):
+        attempt += 1
+        size_before = _get_file_size(temp_file_name)
         try:
             temp_download_path = await client.download_media(
                 message,
@@ -470,39 +507,63 @@ async def download_media(
                 ),
             )
 
-            if temp_download_path and isinstance(temp_download_path, str):
-                _check_download_finish(media_size, temp_download_path, ui_file_name)
-                await asyncio.sleep(0.5)
-                _move_to_download_path(temp_download_path, file_name)
-                # TODO: if not exist file size or media
-                return DownloadStatus.SuccessDownload, file_name
+            if not isinstance(temp_download_path, str) or not temp_download_path:
+                consecutive_failures += 1
+                logger.warning(
+                    f"Message[{message.id}]: "
+                    f"{_t('download interrupted, retrying')} "
+                    f"({consecutive_failures}/{DOWNLOAD_MAX_RETRY})"
+                )
+                await asyncio.sleep(RETRY_TIME_OUT)
+                continue
+
+            if not _check_download_finish(media_size, temp_download_path, ui_file_name):
+                # 尺寸不符：保留临时文件，下一次从断点续传；比源文件还大说明文件已损坏
+                if _get_file_size(temp_download_path) > media_size:
+                    _remove_file(temp_download_path)
+                consecutive_failures += 1
+                await asyncio.sleep(RETRY_TIME_OUT)
+                message = await fetch_message(client, message)
+                continue
+
+            await asyncio.sleep(0.5)
+            _move_to_download_path(temp_download_path, file_name)
+            return DownloadStatus.SuccessDownload, file_name
         except pyrogram.errors.exceptions.bad_request_400.BadRequest:
             logger.warning(
                 f"Message[{message.id}]: {_t('file reference expired, refetching')}..."
             )
             await asyncio.sleep(RETRY_TIME_OUT)
             message = await fetch_message(client, message)
-            if _check_timeout(retry, message.id):
-                # pylint: disable = C0301
-                logger.error(
-                    f"Message[{message.id}]: "
-                    f"{_t('file reference expired for 3 retries, download skipped.')}"
-                )
+            consecutive_failures += 1
         except pyrogram.errors.exceptions.flood_420.FloodWait as wait_err:
             await asyncio.sleep(wait_err.value)
-            logger.warning("Message[{}]: FlowWait {}", message.id, wait_err.value)
-            _check_timeout(retry, message.id)
-        except TypeError:
-            # pylint: disable = C0301
+            logger.warning(f"Message[{message.id}]: FlowWait {wait_err.value}")
+        except (asyncio.TimeoutError, TimeoutError, ConnectionError, OSError) as e:
+            # 请求超时/网络中断：pyrogram 会保留已写入的字节，下一次自动续传
+            size_after = _get_file_size(temp_file_name)
             logger.warning(
-                f"{_t('Timeout Error occurred when downloading Message')}[{message.id}], "
-                f"{_t('retrying after')} {RETRY_TIME_OUT} {_t('seconds')}"
+                f"Message[{message.id}]: "
+                f"{_t('download timeout or network error')}"
+                f"({e.__class__.__name__}), {_t('retrying after')} "
+                f"{RETRY_TIME_OUT} {_t('seconds')}, "
+                f"{size_after}/{media_size}"
             )
             await asyncio.sleep(RETRY_TIME_OUT)
-            if _check_timeout(retry, message.id):
-                logger.error(
-                    f"Message[{message.id}]: {_t('Timing out after 3 reties, download skipped.')}"
+            try:
+                message = await fetch_message(client, message)
+            except Exception as fetch_err:
+                logger.warning(f"Message[{message.id}]: refetch error {fetch_err}")
+
+            if size_after > size_before:
+                # 有进展就清零连续失败计数，继续断点续传
+                logger.info(
+                    f"Message[{message.id}]: {_t('resume download')} "
+                    f"{size_after}/{media_size}"
                 )
+                consecutive_failures = 0
+            else:
+                consecutive_failures += 1
         except Exception as e:
             # pylint: disable = C0301
             logger.error(
@@ -512,6 +573,11 @@ async def download_media(
             )
             break
 
+    logger.error(
+        f"Message[{message.id}]: {_t('download failed')}, "
+        f"{_t('downloaded')} {_get_file_size(temp_file_name)}/{media_size}, "
+        f"{_t('file name')}: {ui_file_name}"
+    )
     return DownloadStatus.FailedDownload, None
 
 

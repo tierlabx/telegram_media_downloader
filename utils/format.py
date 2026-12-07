@@ -24,7 +24,10 @@ def format_byte(size: float, dot=2):
     """format byte"""
 
     # pylint: disable = R0912
-    if 0 <= size < 1:
+    if size == 0:
+        # 0 字节时不要显示成 "0.0b"（bit 单位），直接给 0.00 B
+        human_size = f"{0:.{dot}f} B"
+    elif 0 < size < 1:
         human_size = str(round(size / 0.125, dot)) + "b"
     elif 1 <= size < 1024:
         human_size = str(round(size, dot)) + "B"

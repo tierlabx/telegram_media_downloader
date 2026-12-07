@@ -65,13 +65,99 @@
   <script src="static/layui/layui.js"></script>
   <script>
 
+    // 正在下载 / 已下载 两个列表的数据源
+    var downloading_list_data = [];
+    var already_download_list_data = [];
+
+    // 下载开关（模板里 inline onclick 需要全局函数）
+    function download_state_change(e) {
+      var target = e.currentTarget || e;
+      var state = target.dataset.value;
+      layui.jquery.ajax({
+        url: "set_download_state?state=" + encodeURIComponent(state)
+        , type: "post"
+        , async: false
+        , dataType: "text"
+        , success: function (result) {
+          layui.jquery("#download_state").html(result);
+          target.dataset.value = result;
+        }
+      });
+    }
+
     layui.use(['table', 'element'], function () {
       var table = layui.table;
       var element = layui.element;
-      var layer = layui.layer;
       var $ = layui.$;
-      var already_download_list_data = new Array()
-      var download_list_table_data = new Array()
+
+      // ---------- 工具函数 ----------
+      function key_of(row) {
+        return row.chat + '-' + row.id;
+      }
+
+      function to_percent(value) {
+        var percent = parseFloat(value);
+        if (isNaN(percent)) {
+          return 0;
+        }
+        return Math.min(Math.max(percent, 0), 100);
+      }
+
+      function escape_html(text) {
+        return String(text === null || text === undefined ? '' : text)
+          .replace(/&/g, '&amp;')
+          .replace(/</g, '&lt;')
+          .replace(/>/g, '&gt;')
+          .replace(/"/g, '&quot;')
+          .replace(/'/g, '&#39;');
+      }
+
+      // 按 key 查找数组下标，找不到返回 -1
+      function index_of(list, key) {
+        for (var i = 0; i < list.length; i++) {
+          if (key_of(list[i]) === key) {
+            return i;
+          }
+        }
+        return -1;
+      }
+
+      function downloading_tbody() {
+        return $('div[lay-id="download_list"] .layui-table-body .layui-table tbody');
+      }
+
+      // 更新进度条（直接操作 DOM，不依赖 element 内部注册）
+      function set_progress(key, percent) {
+        var bar = downloading_tbody().find('div[lay-filter="down-' + key + '"] .layui-progress-bar');
+        if (!bar.length) {
+          return;
+        }
+        var color = 'layui-bg-blue';
+        if (percent >= 100) {
+          color = 'layui-bg-green';
+        } else if (percent <= 30) {
+          color = 'layui-bg-red';
+        }
+        bar.removeClass('layui-bg-blue layui-bg-red layui-bg-green').addClass(color);
+        bar.css('width', percent + '%');
+        bar.find('.layui-progress-text').html(percent + '%');
+      }
+
+      function build_download_row(row) {
+        var key = key_of(row);
+        var percent = to_percent(row.download_progress);
+        return '<tr data-index="' + key + '">' +
+          '<td data-field="chat" data-key="1-0-0" class=""><div class="layui-table-cell laytable-cell-1-0-0">' + escape_html(row.chat) + '</div></td>' +
+          '<td data-field="id" data-key="1-0-1" class=""><div class="layui-table-cell laytable-cell-1-0-1">' + escape_html(row.id) + '</div></td>' +
+          '<td data-field="filename" data-key="1-0-2" class=""><div class="layui-table-cell laytable-cell-1-0-2" align="center">' + escape_html(row.filename) + '</div></td>' +
+          '<td data-field="total_size" data-key="1-0-3" class=""><div class="layui-table-cell laytable-cell-1-0-3" align="center">' + escape_html(row.total_size) + '</div></td>' +
+          '<td data-field="download_progress" data-key="1-0-4" data-content="' + percent + '" class=""><div class="layui-table-cell laytable-cell-1-0-4" align="center">' +
+          '<div class="layui-progress layui-progress-big" lay-showpercent="true" lay-filter="down-' + key + '">' +
+          '<div class="layui-progress-bar layui-bg-blue" lay-percent="' + percent + '%" style="width: ' + percent + '%;"><span class="layui-progress-text">' + percent + '%</span></div>' +
+          '</div></div></td>' +
+          '<td data-field="download_speed" data-key="1-0-5" class=""><div class="layui-table-cell laytable-cell-1-0-5" align="center" lay-filter="down_speed-' + key + '">' + escape_html(row.download_speed) + '</div></td>' +
+          '</tr>';
+      }
 
       $.ajax({
         url: "get_app_version"
@@ -79,26 +165,15 @@
         , async: false
         , dataType: "text"
         , success: function (result) {
-          $("#app_version").html(result)
+          $("#app_version").html(result);
         }
       });
 
-      download_state_change = function(e) {
-        $.ajax({
-        url: "set_download_state?state=" + e.dataset.value
-        , type: "post"
-        , async: false
-        , dataType: "text"
-        , success: function (result) {
-          $("#download_state").html(result)
-          e.dataset.value=result
-        }
-      });
-    }
-
-      tableIns = table.render({
+      // ---------- 表格渲染 ----------
+      table.render({
         elem: '#download_list'
-        , data: download_list_table_data
+        , id: 'download_list'
+        , data: downloading_list_data
         , title: 'download_list'
         , height: 'full-160'
         , limit: 10000
@@ -109,42 +184,40 @@
           , { field: 'total_size', title: 'total byte', align: 'center' }
           , {
             field: 'download_progress', title: 'download progress', align: 'center', templet: function (d) {
-              var ys = '';
-              if (30 < d.download_progress && d.download_progress < 100) {
-                ys = 'layui-bg-blue'
-              } else if (0 < d.download_progress && d.download_progress <= 30) {
-                ys = 'layui-bg-red'
-              }
-              else if (100 == d.download_progress) {
-                ys = 'layui-bg-green'
-              }
-              return '<div class="layui-progress layui-progress-big" lay-showpercent="true"  lay-filter="down-' + d.id + '"><div class="layui-progress-bar ' + ys + '" lay-percent="' + d.download_progress + '%"></div></div>'
+              var key = key_of(d);
+              var percent = to_percent(d.download_progress);
+              var color = percent >= 100 ? 'layui-bg-green' : (percent <= 30 ? 'layui-bg-red' : 'layui-bg-blue');
+              return '<div class="layui-progress layui-progress-big" lay-showpercent="true" lay-filter="down-' + key + '">' +
+                '<div class="layui-progress-bar ' + color + '" lay-percent="' + percent + '%" style="width: ' + percent + '%;">' +
+                '<span class="layui-progress-text">' + percent + '%</span></div></div>';
             }
           }
           , { field: 'download_speed', title: 'download speed', align: 'center' }
         ]]
-        , done: function (res, currentCount) {
-          element.render()
+        , done: function () {
+          element.render();
         }
       });
 
       table.render({
         elem: '#already_download_list'
+        , id: 'already_download_list'
         , data: already_download_list_data
         , title: 'already_download_list'
         , height: 'full-160'
         , limit: 10000
         , cols: [[
-
           { field: 'id', title: 'id', width: 100 }
           , { field: 'filename', title: 'file name', align: 'center' }
           , { field: 'total_size', title: 'total size', align: 'center' }
           , { field: 'save_path', title: 'save path', align: 'center' }
-        ]], done: function (res, currentCount) {
-          element.render()
+        ]]
+        , done: function () {
+          element.render();
         }
       });
 
+      // ---------- 正在下载 ----------
       function update_download_list() {
         $.ajax({
           url: "get_download_list?already_down=false"
@@ -152,92 +225,69 @@
           , async: false
           , dataType: "json"
           , success: function (result) {
-            // first remove finish and update
-            for (var j = 0, len2 = download_list_table_data.length; j < len2; j++) {
-              find_iter = false
-              for (var i = 0, len = result.length; i < len; i++) {
-                if (result[i].chat == download_list_table_data[j].chat && result[i].id == download_list_table_data[j].id) {
-                  download_list_table_data[j].download_progress = result[i].download_progress
-                  var progress = download_list_table_data[j].download_progress
-                  element.progress('down-' + result[i].chat + '-' + result[i].id, progress + '%');
-
-                  var download_speed_obj = $('div[lay-filter="down_speed-' + result[i].chat + '-' + result[i].id + '"]')
-                  download_speed_obj.html(result[i].download_speed)
-
-                  if (progress == 100) {
-                    var device_obj = $('div[lay-filter="down-' + result[i].chat + '-' + result[i].id + '"] div')
-                    device_obj.removeClass("layui-bg-blue")
-                    device_obj.addClass("layui-bg-green")
-                    obj = $('div[lay-id="download_list"]  tr[data-index="' + result[i].chat + '-' + result[i].id + '"]')
-                    obj.remove()
-                  }
-                  find_iter = true
-                  break
-                }
-              }
-
+            if (!$.isArray(result)) {
+              return;
             }
 
-            // new task
-            for (var i = 0, len = result.length; i < len; i++) {
-              find_iter = false
-              for (var j = 0, len2 = download_list_table_data.length; j < len2; j++) {
-                if (result[i].chat == download_list_table_data[j].chat && result[i].id == download_list_table_data[j].id) {
-                  find_iter = true
-                  break
-                }
-              }
+            var seen = {};
+            var tbody = downloading_tbody();
+            var need_reload = false;
 
-              if (find_iter || result[i].download_progress == 100) {
+            for (var i = 0; i < result.length; i++) {
+              var row = result[i];
+              var key = key_of(row);
+              var percent = to_percent(row.download_progress);
+              seen[key] = true;
+
+              var idx = index_of(downloading_list_data, key);
+
+              if (percent >= 100) {
+                // 已完成，从"正在下载"里移除，交给"已下载"页
+                if (idx >= 0) {
+                  downloading_list_data.splice(idx, 1);
+                  tbody.find('tr[data-index="' + key + '"]').remove();
+                }
                 continue;
               }
-              // not found
-              obj = $('div[lay-id="download_list"]  .layui-table-body .layui-table tbody')
-              var tr = ' <tr data-index="' + result[i].chat + '-' + result[i].id + '">' +
-                '<td data-field="id" data-key="1-0-0" class=""><div class="layui-table-cell laytable-cell-1-0-0">' + result[i].chat + '</div></td>' +
-                '<td data-field="id" data-key="1-0-1" class=""><div class="layui-table-cell laytable-cell-1-0-1">' + result[i].id + '</div></td>' +
-                '<td data-field="filename" data-key="1-0-2" class=""><div class="layui-table-cell laytable-cell-1-0-2" align="center">' + result[i].filename + '</div></td>' +
-                '<td data-field="total_size" data-key="1-0-3" class=""><div class="layui-table-cell laytable-cell-1-0-3" align="center">' + result[i].total_size + '</div></td>' +
-                '<td data-field="download_progress" data-key="1-0-4" data-content="' + result[i].download_progress + '" class=""><div class="layui-table-cell laytable-cell-1-0-4" align="center"><div class="layui-progress layui-progress-big" lay-showpercent="true" lay-filter="down-' + result[i].chat + '-' + result[i].id + '"><div class="layui-progress-bar layui-bg-blue" lay-percent="' + result[i].download_progress + '%" style="width: ' + result[i].download_progress + '%;"><span class="layui-progress-text">' + result[i].download_progress + '%</span></div></div></div></td>' +
-                '<td data-field="download_speed" data-key="1-0-5" class=""><div class="layui-table-cell laytable-cell-1-0-5" align="center"lay-filter="down_speed-' + result[i].chat + '-' + result[i].id + '">' + result[i].download_speed + '</div></td>' +
-                "  </tr>";
-              obj.append(tr)
-              download_list_table_data.push(result[i])
 
-              if (download_list_table_data.length == 1) {
-                $(".layui-none").remove()
+              if (idx >= 0) {
+                downloading_list_data[idx] = row;
+                if (!tbody.length) {
+                  need_reload = true;
+                  continue;
+                }
+                set_progress(key, percent);
+                tbody.find('div[lay-filter="down_speed-' + key + '"]').html(escape_html(row.download_speed));
+              } else {
+                downloading_list_data.push(row);
+                if (!tbody.length) {
+                  // 表格还没有 tbody（初始空表），交给 reload 渲染
+                  need_reload = true;
+                  continue;
+                }
+                $('div[lay-id="download_list"] .layui-none').remove();
+                tbody.append(build_download_row(row));
+                set_progress(key, percent);
               }
-
-              element.render()
-
             }
 
-            element.render()
+            // 服务端已经不存在的任务（失败/取消）也从列表移除
+            for (var j = downloading_list_data.length - 1; j >= 0; j--) {
+              var old_key = key_of(downloading_list_data[j]);
+              if (!seen[old_key]) {
+                downloading_list_data.splice(j, 1);
+                tbody.find('tr[data-index="' + old_key + '"]').remove();
+              }
+            }
+
+            if (need_reload) {
+              table.reload('download_list', { data: downloading_list_data });
+            }
           }
         });
+      }
 
-      };
-
-
-      function update_download_status() {
-        $.ajax({
-          url: "get_download_status"
-          , type: "get"
-          , async: false
-          , dataType: "json"
-          , success: function (result) {
-            $("#download_speed_title").html(result.download_speed)
-          }
-        });
-
-      };
-
-
-      var update_download_list_int = self.setInterval(update_download_list, 1000);
-      var update_download_status_int = self.setInterval(update_download_status, 1000);
-      var update_already_download_list_int = 0;
-
-
+      // ---------- 已下载 ----------
       function update_already_download_list() {
         $.ajax({
           url: "get_download_list?already_down=true"
@@ -245,65 +295,75 @@
           , async: false
           , dataType: "json"
           , success: function (result) {
-            // if not exist then add
-            for (var i = 0, len = result.length; i < len; i++) {
-              if (result[i].download_progress != 100) {
-                continue
-              }
-
-              find_iter = false
-
-              for (var j = 0, len2 = already_download_list_data.length; j < len2; j++) {
-                if (result[i].chat == download_list_table_data[i].chat && result[i].id == already_download_list_data[j].id) {
-                  find_iter = true
-                  break
-                }
-              }
-
-              if (find_iter) {
-                continue;
-              }
-              // not found
-              obj = $('div[lay-id="already_download_list"]  .layui-table-body .layui-table tbody')
-              var tr = ' <tr data-index="' + result[i].chat + '-' + result[i].id + '">' +
-                '<td data-field="id" data-key="2-0-0" class=""><div class="layui-table-cell laytable-cell-2-0-0">' + result[i].id + '</div></td>' +
-                '<td data-field="filename" data-key="2-0-1" class=""><div class="layui-table-cell laytable-cell-2-0-1" align="center">' + result[i].filename + '</div></td>' +
-                '<td data-field="total_size" data-key="2-0-2" class=""><div class="layui-table-cell laytable-cell-2-0-2" align="center">' + result[i].total_size + '</div></td>' +
-                '<td data-field="save_path" data-key="2-0-3" class=""><div class="layui-table-cell laytable-cell-2-0-3" align="center">' + result[i].save_path + '</div></td>' +
-                "  </tr>";
-              obj.append(tr)
-
-              already_download_list_data.push(result[i])
-
-              if (already_download_list_data.length == 1) {
-                $(".layui-none").remove()
-              }
-              element.render()
+            if (!$.isArray(result)) {
+              return;
             }
 
-            element.render()
+            var changed = false;
+            for (var i = 0; i < result.length; i++) {
+              var row = result[i];
+
+              if (to_percent(row.download_progress) < 100) {
+                continue;
+              }
+
+              // 注意：这里要拿"已下载"列表自己的元素做比较，
+              // 之前误写成 download_list_table_data[i] 会越界/串数据
+              if (index_of(already_download_list_data, key_of(row)) < 0) {
+                already_download_list_data.push(row);
+                changed = true;
+              }
+            }
+
+            if (changed) {
+              table.reload('already_download_list', { data: already_download_list_data });
+            }
           }
         });
+      }
 
-      };
+      // ---------- 下载速度 ----------
+      function update_download_status() {
+        $.ajax({
+          url: "get_download_status"
+          , type: "get"
+          , async: false
+          , dataType: "json"
+          , success: function (result) {
+            $("#download_speed_title").html(result.download_speed);
+          }
+        });
+      }
+
+      // ---------- 定时器与 Tab 切换 ----------
+      var update_download_list_int = 0;
+      var update_already_download_list_int = 0;
+
+      function start_downloading_timer() {
+        clearInterval(update_download_list_int);
+        update_download_list();
+        update_download_list_int = setInterval(update_download_list, 1000);
+      }
+
+      function start_downloaded_timer() {
+        clearInterval(update_already_download_list_int);
+        update_already_download_list();
+        update_already_download_list_int = setInterval(update_already_download_list, 1000);
+      }
+
+      start_downloading_timer();
+      setInterval(update_download_status, 1000);
 
       element.on('tab(telegram_media_downloader)', function (data) {
-        if (data.index != 0) {
-          clearInterval(update_download_list_int);
-        }
-
         if (data.index == 0) {
-          update_download_list_int = self.setInterval(update_download_list, 1000);
-        }
-
-        if (data.index != 1) {
+          start_downloading_timer();
           clearInterval(update_already_download_list_int);
+          update_already_download_list_int = 0;
+        } else if (data.index == 1) {
+          start_downloaded_timer();
+          clearInterval(update_download_list_int);
+          update_download_list_int = 0;
         }
-
-        if (data.index == 1) {
-          update_already_download_list_int = self.setInterval(update_already_download_list, 1000);
-        }
-
       });
 
     });

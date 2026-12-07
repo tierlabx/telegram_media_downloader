@@ -82,7 +82,7 @@ class DownloadBot:
 
     def remove_task_node(self, task_id: int):
         """Remove task node"""
-        self.task_node.pop(task_id)
+        self.task_node.pop(task_id, None)
 
     def stop_task(self, task_id: str):
         """Stop task"""
@@ -123,6 +123,14 @@ class DownloadBot:
         """
 
         self.download_filter = _config.get("download_filter", self.download_filter)
+        if isinstance(self.download_filter, str):
+            self.download_filter = (
+                [self.download_filter] if self.download_filter else []
+            )
+        elif self.download_filter is None:
+            self.download_filter = []
+        else:
+            self.download_filter = list(self.download_filter)
 
         return True
 
@@ -130,7 +138,11 @@ class DownloadBot:
         """Update config from str."""
         self.config["download_filter"] = self.download_filter
 
-        with open("d", "w", encoding="utf-8") as yaml_file:
+        config_dir = os.path.dirname(self.config_path)
+        if config_dir:
+            os.makedirs(config_dir, exist_ok=True)
+
+        with open(self.config_path, "w", encoding="utf-8") as yaml_file:
             self._yaml.dump(self.config, yaml_file)
 
     async def start(
@@ -301,7 +313,7 @@ class DownloadBot:
         except Exception:
             pass
 
-        self.reply_task = _bot.app.loop.create_task(_bot.update_reply_message())
+        self.reply_task = self.app.loop.create_task(self.update_reply_message())
 
         self.bot.add_handler(
             MessageHandler(
@@ -528,9 +540,17 @@ async def add_filter(client: pyrogram.Client, message: pyrogram.types.Message):
     filter_str = replace_date_time(args[1])
     res, err = _bot.filter.check_filter(filter_str)
     if res:
-        _bot.app.down = args[1]
+        # 真正生效：写入 bot 的下载过滤器并持久化到 bot.yaml
+        if filter_str not in _bot.download_filter:
+            _bot.download_filter.append(filter_str)
+        try:
+            _bot.update_config()
+        except Exception as e:
+            logger.warning(f"update bot config error: {e}")
         await client.send_message(
-            message.from_user.id, f"{_t('Add download filter')} : {args[1]}"
+            message.from_user.id,
+            f"{_t('Add download filter')} : {args[1]}\n"
+            f"{_t('Total')}: {len(_bot.download_filter)}",
         )
     else:
         await client.send_message(
@@ -790,8 +810,10 @@ async def remove_replace_advertisement_filter(
                 message.from_user.id, f"{_t('Remove filter')} : {filter_str}"
             )
         else:
-            _bot.app.replace_advertisement_list.append(filter_str)
-            await client.send_message()
+            await client.send_message(
+                message.from_user.id,
+                f"{_t('Filter')} : {filter_str} {_t('not exist')}",
+            )
         _bot.app.update_config(True)
     except Exception as e:
         await client.send_message(
@@ -886,6 +908,7 @@ async def download_from_link(client: pyrogram.Client, message: pyrogram.types.Me
         await client.send_message(
             message.from_user.id, msg, parse_mode=pyrogram.enums.ParseMode.HTML
         )
+        return
 
     chat_id, message_id, _ = await parse_link(_bot.client, text[0])
 
@@ -900,7 +923,7 @@ async def download_from_link(client: pyrogram.Client, message: pyrogram.types.Me
             if download_message:
                 await direct_download(_bot, entity.id, message, download_message)
             else:
-                client.send_message(
+                await client.send_message(
                     message.from_user.id,
                     f"{_t('From')} {entity.title} {_t('download')} {message_id} {_t('error')}!",
                     reply_to_message_id=message.id,
@@ -948,9 +971,13 @@ async def download_from_bot(client: pyrogram.Client, message: pyrogram.types.Mes
     limit = 0
     if end_offset_id:
         if end_offset_id < start_offset_id:
-            raise ValueError(
-                f"end_offset_id < start_offset_id, {end_offset_id} < {start_offset_id}"
+            await client.send_message(
+                message.from_user.id,
+                f"end_offset_id({end_offset_id}) < start_offset_id({start_offset_id}),"
+                f" {_t('must be greater than')}",
+                reply_to_message_id=message.id,
             )
+            return
 
         limit = end_offset_id - start_offset_id + 1
 
@@ -966,6 +993,7 @@ async def download_from_bot(client: pyrogram.Client, message: pyrogram.types.Mes
             return
     try:
         chat_id, _, _ = await parse_link(_bot.client, url)
+        entity = None
         if chat_id:
             entity = await _bot.client.get_chat(chat_id)
         if entity:
@@ -1071,6 +1099,7 @@ async def get_forward_task_node(
             await client.send_message(
                 message.from_user.id, err, reply_to_message_id=message.id
             )
+            return None
 
     last_reply_message = await client.send_message(
         message.from_user.id,
@@ -1437,7 +1466,10 @@ async def stop_task(
                 f"{_t('No Task')}",
             )
     else:
-        task_id = query.data.split(" ")[2]
+        parts = query.data.split(" ")
+        if len(parts) < 3:
+            return
+        task_id = parts[2]
         await client.edit_message_text(
             query.message.from_user.id,
             query.message.id,
