@@ -66,6 +66,7 @@ class QueryHandler(Enum):
     StopDownload = 1
     StopForward = 2
     StopListenForward = 3
+    RetryDownload = 4
 
 
 @dataclass
@@ -99,6 +100,7 @@ class QueryHandlerStr:
         QueryHandler.StopDownload.value: "stop_download",
         QueryHandler.StopForward.value: "stop_forward",
         QueryHandler.StopListenForward.value: "stop_listen_forward",
+        QueryHandler.RetryDownload.value: "retry_download",
     }
 
     @staticmethod
@@ -175,6 +177,11 @@ class TaskNode:
         self.topic_id = topic_id
         self.reply_to_message = None
         self.cloud_drive_upload_stat_dict: dict = {}
+        self.download_error: dict = {}
+        self.retry_messages: dict = {}
+        self.last_edit_has_markup: bool = False
+        self.final_reply_sent: bool = False
+        self.finish_time: float = 0.0
 
     def skip_msg_id(self, msg_id: int):
         """Skip if message id out of range"""
@@ -226,17 +233,17 @@ class TaskNode:
         else:
             self.failed_forward_task += count
 
-    def can_reply(self):
+    def can_reply(self, min_interval: float = 8.0):
         """
         Checks if the bot can reply to a message
             based on the time elapsed since the last reply.
 
         Returns:
             True if the time elapsed since
-                the last reply is greater than 1 second, False otherwise.
+                the last reply is greater than min_interval seconds, False otherwise.
         """
         cur_time = time.time()
-        if cur_time - self.last_reply_time > 1.0:
+        if cur_time - self.last_reply_time > min_interval:
             self.last_reply_time = cur_time
             return True
 

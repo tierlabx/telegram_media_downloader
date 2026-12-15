@@ -20,6 +20,7 @@
       <ul class="layui-tab-title">
         <li class="layui-this">Downloading</li>
         <li>Downloaded</li>
+        <li>Failed <span id="failed_count_badge" style="color: #FF5722;"></span></li>
         <!-- <li>Config</li> -->
       </ul>
       <div class="stop-btn" id="download_state" data-value="{{ download_state }}" onclick="download_state_change(this)"> {{ download_state }} </div>
@@ -30,6 +31,12 @@
       </div>
       <div class="layui-tab-item">
         <table class="layui-hide" id="already_download_list" lay-filter="already_download_list"></table>
+      </div>
+      <div class="layui-tab-item">
+        <div style="padding: 8px 0; text-align: right;">
+          <button type="button" class="layui-btn layui-btn-sm layui-btn-danger" id="clear_failed_btn">Clear Failed</button>
+        </div>
+        <table class="layui-hide" id="failed_download_list" lay-filter="failed_download_list"></table>
       </div>
       <!-- <div class="layui-tab-item">
         <form class="layui-form" action="">
@@ -65,9 +72,10 @@
   <script src="static/layui/layui.js"></script>
   <script>
 
-    // 正在下载 / 已下载 两个列表的数据源
+    // 正在下载 / 已下载 / 已失败 三个列表的数据源
     var downloading_list_data = [];
     var already_download_list_data = [];
+    var failed_download_list_data = [];
 
     // 下载开关（模板里 inline onclick 需要全局函数）
     function download_state_change(e) {
@@ -217,6 +225,33 @@
         }
       });
 
+      table.render({
+        elem: '#failed_download_list'
+        , id: 'failed_download_list'
+        , data: failed_download_list_data
+        , title: 'failed_download_list'
+        , height: 'full-200'
+        , limit: 10000
+        , cols: [[
+          { field: 'chat', title: 'chat', width: 100 }
+          , { field: 'id', title: 'id', width: 100 }
+          , { field: 'filename', title: 'file name', align: 'center' }
+          , { field: 'total_size', title: 'total size', align: 'center', width: 110 }
+          , {
+            field: 'download_progress', title: 'checkpoint', align: 'center', width: 180, templet: function (d) {
+              var percent = to_percent(d.download_progress);
+              return '<div class="layui-progress layui-progress-big" lay-showpercent="true">' +
+                '<div class="layui-progress-bar layui-bg-red" lay-percent="' + percent + '%" style="width: ' + percent + '%;">' +
+                '<span class="layui-progress-text">' + percent + '%</span></div></div>';
+            }
+          }
+          , { field: 'error', title: 'reason', align: 'center' }
+        ]]
+        , done: function () {
+          element.render();
+        }
+      });
+
       // ---------- 正在下载 ----------
       function update_download_list() {
         $.ajax({
@@ -272,15 +307,17 @@
             }
 
             // 服务端已经不存在的任务（失败/取消）也从列表移除
+            var removed_any = false;
             for (var j = downloading_list_data.length - 1; j >= 0; j--) {
               var old_key = key_of(downloading_list_data[j]);
               if (!seen[old_key]) {
                 downloading_list_data.splice(j, 1);
                 tbody.find('tr[data-index="' + old_key + '"]').remove();
+                removed_any = true;
               }
             }
 
-            if (need_reload) {
+            if (need_reload || (removed_any && downloading_list_data.length === 0)) {
               table.reload('download_list', { data: downloading_list_data });
             }
           }
@@ -322,6 +359,54 @@
         });
       }
 
+      // ---------- 已失败 ----------
+      function update_failed_download_list() {
+        $.ajax({
+          url: "get_download_list?status=failed"
+          , type: "get"
+          , async: false
+          , dataType: "json"
+          , success: function (result) {
+            if (!$.isArray(result)) {
+              return;
+            }
+            var changed = result.length !== failed_download_list_data.length;
+            if (!changed) {
+              for (var i = 0; i < result.length; i++) {
+                var a = result[i];
+                var b = failed_download_list_data[i];
+                if (
+                  !b ||
+                  key_of(a) !== key_of(b) ||
+                  a.download_progress !== b.download_progress ||
+                  a.error !== b.error
+                ) {
+                  changed = true;
+                  break;
+                }
+              }
+            }
+            if (changed) {
+              failed_download_list_data = result;
+              table.reload('failed_download_list', { data: failed_download_list_data });
+            }
+          }
+        });
+      }
+
+      $("#clear_failed_btn").on("click", function () {
+        $.ajax({
+          url: "clear_failed_downloads"
+          , type: "post"
+          , dataType: "json"
+          , success: function () {
+            failed_download_list_data = [];
+            table.reload('failed_download_list', { data: failed_download_list_data });
+            $("#failed_count_badge").html("");
+          }
+        });
+      });
+
       // ---------- 下载速度 ----------
       function update_download_status() {
         $.ajax({
@@ -331,6 +416,11 @@
           , dataType: "json"
           , success: function (result) {
             $("#download_speed_title").html(result.download_speed);
+            if (result.failed_count && result.failed_count > 0) {
+              $("#failed_count_badge").html("(" + result.failed_count + ")");
+            } else {
+              $("#failed_count_badge").html("");
+            }
           }
         });
       }
@@ -338,6 +428,7 @@
       // ---------- 定时器与 Tab 切换 ----------
       var update_download_list_int = 0;
       var update_already_download_list_int = 0;
+      var update_failed_download_list_int = 0;
 
       function start_downloading_timer() {
         clearInterval(update_download_list_int);
@@ -351,18 +442,35 @@
         update_already_download_list_int = setInterval(update_already_download_list, 1000);
       }
 
+      function start_failed_timer() {
+        clearInterval(update_failed_download_list_int);
+        update_failed_download_list();
+        update_failed_download_list_int = setInterval(update_failed_download_list, 1000);
+      }
+
       start_downloading_timer();
+      update_download_status();
       setInterval(update_download_status, 1000);
 
       element.on('tab(telegram_media_downloader)', function (data) {
         if (data.index == 0) {
           start_downloading_timer();
           clearInterval(update_already_download_list_int);
+          clearInterval(update_failed_download_list_int);
           update_already_download_list_int = 0;
+          update_failed_download_list_int = 0;
         } else if (data.index == 1) {
           start_downloaded_timer();
           clearInterval(update_download_list_int);
+          clearInterval(update_failed_download_list_int);
           update_download_list_int = 0;
+          update_failed_download_list_int = 0;
+        } else if (data.index == 2) {
+          start_failed_timer();
+          clearInterval(update_download_list_int);
+          clearInterval(update_already_download_list_int);
+          update_download_list_int = 0;
+          update_already_download_list_int = 0;
         }
       });
 

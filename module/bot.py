@@ -2,6 +2,7 @@
 
 import asyncio
 import os
+import time
 from datetime import datetime
 from typing import Callable, List, Union
 
@@ -23,10 +24,12 @@ from module.app import (
     TaskType,
     UploadStatus,
 )
+from module.download_stat import get_active_download_by_unique_id
 from module.filter import Filter
 from module.get_chat_history_v2 import get_chat_history_v2
 from module.language import Language, _t
 from module.pyrogram_extension import (
+    HookClient,
     check_user_permission,
     get_utf16_length,
     parse_link,
@@ -34,6 +37,7 @@ from module.pyrogram_extension import (
     report_bot_forward_status,
     report_bot_status,
     retry,
+    set_max_concurrent_transmissions,
     set_meta_data,
     upload_telegram_chat_message,
 )
@@ -70,6 +74,7 @@ class DownloadBot:
         self.download_filter: List[str] = []
         self.task_id: int = 0
         self.reply_task = None
+        self.failed_task_nodes: dict = {}
 
     def gen_task_id(self) -> int:
         """Gen task id"""
@@ -100,14 +105,33 @@ class DownloadBot:
     async def update_reply_message(self):
         """Update reply message"""
         while self.is_running:
+            now = time.time()
             for key, value in self.task_node.copy().items():
-                if value.is_running:
-                    await report_bot_status(self.bot, value)
+                if not value.is_running:
+                    continue
 
-            for key, value in self.task_node.copy().items():
-                if value.is_running and value.is_finish():
+                if not value.is_finish():
+                    await report_bot_status(self.bot, value)
+                    continue
+
+                if not value.finish_time:
+                    value.finish_time = now
+
+                if not value.final_reply_sent:
+                    await report_bot_status(self.bot, value, immediate_reply=True)
+
+                if value.final_reply_sent or (now - value.finish_time >= 600):
+                    if (
+                        value.failed_download_task > 0
+                        and not value.is_stop_transmission
+                        and value.retry_messages
+                    ):
+                        self.failed_task_nodes[key] = value
+                        while len(self.failed_task_nodes) > 50:
+                            oldest_key = next(iter(self.failed_task_nodes))
+                            self.failed_task_nodes.pop(oldest_key, None)
                     self.remove_task_node(key)
-            await asyncio.sleep(3)
+            await asyncio.sleep(5)
 
     def assign_config(self, _config: dict):
         """assign config from str.
@@ -153,14 +177,16 @@ class DownloadBot:
         download_chat_task: Callable,
     ):
         """Start bot"""
-        self.bot = pyrogram.Client(
+        self.bot = HookClient(
             app.application_name + "_bot",
             api_hash=app.api_hash,
             api_id=app.api_id,
             bot_token=app.bot_token,
             workdir=app.session_file_path,
             proxy=app.proxy,
+            start_timeout=app.start_timeout,
         )
+        set_max_concurrent_transmissions(self.bot, app.max_concurrent_transmissions)
 
         # Command list
         commands = [
@@ -858,6 +884,60 @@ async def direct_download(
     node.is_running = True
 
 
+def _get_media_unique_id(message: pyrogram.types.Message) -> str:
+    """提取消息媒体的 file_unique_id，无媒体时返回空串。"""
+    media_enum = getattr(message, "media", None)
+    if not media_enum:
+        return ""
+    media_attr = getattr(media_enum, "value", media_enum)
+    if not isinstance(media_attr, str):
+        return ""
+    media_obj = getattr(message, media_attr, None)
+    return getattr(media_obj, "file_unique_id", None) or ""
+
+
+async def resolve_user_client_message(message: pyrogram.types.Message):
+    """优先将转发给 Bot 的媒体切换为个人号客户端下载，绕开 Telegram Bot 大文件限速。"""
+    user_client = _bot.client
+    fallback_chat_id = message.from_user.id if message.from_user else message.chat.id
+
+    if user_client:
+        forward_chat = getattr(message, "forward_from_chat", None)
+        forward_msg_id = getattr(message, "forward_from_message_id", None)
+        if forward_chat and forward_msg_id:
+            try:
+                orig_msg = await user_client.get_messages(
+                    forward_chat.id, forward_msg_id
+                )
+                if (
+                    orig_msg
+                    and not getattr(orig_msg, "empty", False)
+                    and getattr(orig_msg, "media", None)
+                ):
+                    return forward_chat.id, orig_msg, user_client
+            except Exception as e:
+                logger.warning(
+                    f"Fetch original forwarded message failed "
+                    f"(chat={forward_chat.id}, msg={forward_msg_id}): {e}"
+                )
+
+        file_unique_id = _get_media_unique_id(message)
+        if file_unique_id and _bot.bot_info:
+            try:
+                async for user_msg in user_client.get_chat_history(
+                    _bot.bot_info.id, limit=10
+                ):
+                    if _get_media_unique_id(user_msg) == file_unique_id:
+                        return fallback_chat_id, user_msg, user_client
+            except Exception as e:
+                logger.warning(f"Match forwarded media in user chat failed: {e}")
+
+    logger.warning(
+        f"Message[{message.id}]: cannot switch to user client, fallback to bot client."
+    )
+    return fallback_chat_id, message, _bot.bot
+
+
 async def download_forward_media(
     client: pyrogram.Client, message: pyrogram.types.Message
 ):
@@ -872,8 +952,28 @@ async def download_forward_media(
         None
     """
 
-    if message.media and getattr(message, message.media.value):
-        await direct_download(_bot, message.from_user.id, message, message, client)
+    if message.media and getattr(message, message.media.value, None):
+        file_unique_id = _get_media_unique_id(message)
+        active = get_active_download_by_unique_id(file_unique_id)
+        if active:
+            _, _, rec = active
+            total_size = rec.get("total_size") or 0
+            down_byte = rec.get("down_byte") or 0
+            progress = round(down_byte / total_size * 100, 1) if total_size > 0 else 0
+            await client.send_message(
+                message.from_user.id,
+                f"⏳ 该文件正在下载中（task id: {rec.get('task_id', '-')}, "
+                f"进度 {progress}%），无需重复转发。",
+                reply_to_message_id=message.id,
+            )
+            return
+
+        target_chat_id, download_msg, download_client = (
+            await resolve_user_client_message(message)
+        )
+        await direct_download(
+            _bot, target_chat_id, message, download_msg, download_client
+        )
         return
 
     await client.send_message(
@@ -1478,6 +1578,78 @@ async def stop_task(
         _bot.stop_task(task_id)
 
 
+async def retry_download_task(
+    client: pyrogram.Client, query: pyrogram.types.CallbackQuery
+):
+    """处理 Bot 消息上的“重试 / 断点续传”按钮回调。"""
+    parts = (query.data or "").split()
+    if len(parts) < 2:
+        return
+    try:
+        old_task_id = int(parts[1])
+    except ValueError:
+        return
+
+    old_node = _bot.failed_task_nodes.get(old_task_id) or _bot.task_node.get(
+        old_task_id
+    )
+    if not old_node or not old_node.retry_messages:
+        await query.answer("任务记录已过期，请重新转发", show_alert=True)
+        return
+
+    retry_items = []
+    for item in old_node.retry_messages.values():
+        msg = item.get("message")
+        if not msg:
+            continue
+        uid = _get_media_unique_id(msg)
+        if uid and get_active_download_by_unique_id(uid):
+            continue
+        retry_items.append(item)
+
+    if not retry_items:
+        await query.answer("该文件已在下载队列中，无需重复重试", show_alert=True)
+        return
+
+    user_id = (
+        query.from_user.id
+        if getattr(query, "from_user", None)
+        else old_node.from_user_id
+    )
+    bot_client = _bot.bot or client
+    reply_msg = await bot_client.send_message(
+        user_id,
+        "🔄 正在从断点重试下载...",
+        reply_to_message_id=query.message.id if query.message else None,
+    )
+
+    new_node = TaskNode(
+        chat_id=old_node.chat_id,
+        from_user_id=user_id,
+        reply_message_id=reply_msg.id,
+        replay_message="Retrying download...",
+        limit=len(retry_items),
+        bot=bot_client,
+        task_id=_bot.gen_task_id(),
+    )
+    new_node.client = retry_items[0].get("client") or old_node.client
+    _bot.add_task_node(new_node)
+
+    for item in retry_items:
+        await _bot.add_download_task(item["message"], new_node)
+    new_node.is_running = True
+
+    if query.message:
+        try:
+            await bot_client.edit_message_reply_markup(
+                user_id, query.message.id, reply_markup=None
+            )
+        except Exception:
+            pass
+
+    await query.answer(f"已发起断点续传重试 (task id: {new_node.task_id})")
+
+
 async def on_query_handler(
     client: pyrogram.Client, query: pyrogram.types.CallbackQuery
 ):
@@ -1492,7 +1664,15 @@ async def on_query_handler(
         None
     """
 
-    for it in QueryHandler:
+    if query.data and query.data.startswith("retry_download "):
+        await retry_download_task(client, query)
+        return
+
+    for it in (
+        QueryHandler.StopDownload,
+        QueryHandler.StopForward,
+        QueryHandler.StopListenForward,
+    ):
         queryHandler = QueryHandlerStr.get_str(it.value)
         if queryHandler in query.data:
             await stop_task(client, query, queryHandler, TaskType(it.value))

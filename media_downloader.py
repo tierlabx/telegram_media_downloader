@@ -1,5 +1,6 @@
 """Downloads media from telegram."""
 import asyncio
+import inspect
 import logging
 import os
 import shutil
@@ -14,7 +15,11 @@ from rich.logging import RichHandler
 
 from module.app import Application, ChatDownloadConfig, DownloadStatus, TaskNode
 from module.bot import start_download_bot, stop_download_bot
-from module.download_stat import update_download_status
+from module.download_stat import (
+    init_download_stat,
+    mark_download_status,
+    update_download_status,
+)
 from module.get_chat_history_v2 import get_chat_history_v2
 from module.language import _t
 from module.pyrogram_extension import (
@@ -29,7 +34,12 @@ from module.pyrogram_extension import (
     upload_telegram_chat,
 )
 from module.web import init_web
-from utils.format import extract_drama_title, truncate_filename, validate_title
+from utils.format import (
+    extract_drama_title,
+    format_byte,
+    truncate_filename,
+    validate_title,
+)
 from utils.log import LogFilter
 from utils.meta import print_meta
 from utils.meta_data import MetaData
@@ -54,6 +64,25 @@ DOWNLOAD_MAX_RETRY = 5
 DOWNLOAD_MAX_ATTEMPT = 50
 # get_file 的分块大小，续传 offset 以该值为单位
 DOWNLOAD_CHUNK_SIZE = 1024 * 1024
+# 单块拉取超时时间（秒），防止限速或半死 TCP 连接无限卡死
+DOWNLOAD_CHUNK_TIMEOUT = 45
+# 渐进式重试退避（秒）
+DOWNLOAD_RETRY_BACKOFF = (3, 5, 8, 10)
+
+# 正在活跃下载的文件键，防止相同文件并发写坏同一临时文件
+_active_download_keys: dict = {}
+# 记录每个 (client_id, dc_id) 当前正在执行的下载数，避免重置 session 时误伤并发任务
+_active_dc_downloads: dict = {}
+
+_RETRYABLE_RPC_ERRORS = tuple(
+    err
+    for err in (
+        getattr(pyrogram.errors, "InternalServerError", None),
+        getattr(pyrogram.errors, "ServiceUnavailable", None),
+    )
+    if err is not None
+)
+_BASE_RPC_ERROR = getattr(pyrogram.errors, "RPCError", None)
 
 logging.getLogger("pyrogram.session.session").addFilter(LogFilter())
 logging.getLogger("pyrogram.client").addFilter(LogFilter())
@@ -128,6 +157,89 @@ def _get_file_size(file_path: str) -> int:
         return 0
 
 
+def _resolve_part_file_path(temp_file_name: str, file_unique_id: str) -> str:
+    """生成与 message_id 解耦的稳定断点路径，并兼容迁移历史旧临时文件。"""
+    if not file_unique_id:
+        return temp_file_name
+
+    part_file_name = truncate_filename(
+        os.path.join(app.temp_save_path, f"{validate_title(file_unique_id)}.part")
+    )
+    if (
+        part_file_name != temp_file_name
+        and not os.path.exists(part_file_name)
+        and _get_file_size(temp_file_name) > 0
+    ):
+        part_dir = os.path.dirname(part_file_name)
+        if part_dir:
+            os.makedirs(part_dir, exist_ok=True)
+        try:
+            shutil.move(temp_file_name, part_file_name)
+            logger.info(
+                f"Migrated legacy temp file to stable checkpoint: {part_file_name}"
+            )
+        except OSError as e:
+            logger.warning(f"Failed to migrate temp file {temp_file_name}: {e}")
+    return part_file_name
+
+
+def _get_retry_delay(failure_count: int) -> int:
+    """根据连续失败次数计算渐进式退避秒数。"""
+    if failure_count <= 0:
+        return DOWNLOAD_RETRY_BACKOFF[0]
+    idx = min(failure_count - 1, len(DOWNLOAD_RETRY_BACKOFF) - 1)
+    return DOWNLOAD_RETRY_BACKOFF[idx]
+
+
+async def _reset_media_session(client: pyrogram.client.Client, dc_id: Optional[int]):
+    """在连接超时/限速卡死后安全重置对应 DC 的 media_session，强制重建连接。"""
+    if dc_id is None:
+        return
+    dc_key = (id(client), dc_id)
+    if _active_dc_downloads.get(dc_key, 0) > 1:
+        return
+
+    media_sessions = getattr(client, "media_sessions", None)
+    if not isinstance(media_sessions, dict):
+        return
+
+    old_session = media_sessions.pop(dc_id, None)
+    if old_session is not None:
+        try:
+            stop_fn = getattr(old_session, "stop", None)
+            if callable(stop_fn):
+                res = stop_fn()
+                if inspect.isawaitable(res):
+                    await res
+        except Exception as e:
+            logger.debug(f"Reset media session dc={dc_id} warning: {e}")
+
+
+async def _report_progress(
+    progress, downloaded_bytes: int, media_size: int, progress_args: tuple
+):
+    """统一上报真实累计字节进度，兼容同步与异步回调函数。"""
+    if not callable(progress):
+        return
+    reported = min(downloaded_bytes, media_size) if media_size else downloaded_bytes
+    if inspect.iscoroutinefunction(progress):
+        await progress(reported, media_size, *progress_args)
+    else:
+        res = progress(reported, media_size, *progress_args)
+        if inspect.isawaitable(res):
+            await res
+
+
+def _is_retryable_rpc_error(exc: Exception) -> bool:
+    """判断 RPC 异常是否属于可重试的临时服务端错误。"""
+    if _RETRYABLE_RPC_ERRORS and isinstance(exc, _RETRYABLE_RPC_ERRORS):
+        return True
+    if _BASE_RPC_ERROR and isinstance(exc, _BASE_RPC_ERROR):
+        code = getattr(exc, "CODE", None)
+        return isinstance(code, int) and code >= 500
+    return False
+
+
 async def _download_to_temp(
     client: pyrogram.client.Client,
     message: pyrogram.types.Message,
@@ -142,29 +254,7 @@ async def _download_to_temp(
     pyrogram 自带的 ``download_media`` 每次都用 ``"wb"`` 打开临时文件，
     且捕获异常后会直接 ``os.remove`` 临时文件，所以每次重试都是从 0 开始。
     这里改用底层的 ``client.get_file`` 自己分块拉取，以 ``"ab"`` 追加写入，
-    异常时保留已下载的字节，下次调用从断点继续。
-
-    Parameters
-    ----------
-    client: pyrogram.client.Client
-        Client to interact with Telegram APIs.
-    message: pyrogram.types.Message
-        Message that holds the media.
-    media_type: str
-        Media attribute name, e.g. ``video``/``document``.
-    temp_file_name: str
-        Temp file path that keeps partial data between retries.
-    media_size: int
-        Expected total size, used for progress reporting.
-    progress: callable
-        Progress callback, called as ``progress(current, total, *progress_args)``.
-    progress_args: tuple
-        Extra args passed to the progress callback.
-
-    Returns
-    -------
-    str
-        Path of the temp file holding the downloaded data.
+    异常时保留已下载的字节，下次调用从断点继续，并自行累计真实进度与单块超时保护。
     """
     media = getattr(message, media_type, None)
     if media is None:
@@ -172,6 +262,8 @@ async def _download_to_temp(
 
     # 每次重新解析 file_id：message 被 refetch 之后 file_reference 才是新的
     file_id_obj = FileId.decode(media.file_id)
+    dc_id = getattr(file_id_obj, "dc_id", None)
+    dc_key = (id(client), dc_id) if dc_id is not None else None
 
     directory = os.path.dirname(temp_file_name)
     if directory:
@@ -180,6 +272,7 @@ async def _download_to_temp(
     # get_file 的 offset 单位是 chunk 而不是字节，所以向下取整到完整块，
     # 并把文件截断到该边界，避免半块数据导致后续内容错位。
     offset = 0
+    resume_bytes = 0
     existing = _get_file_size(temp_file_name)
     if existing > 0:
         offset = existing // DOWNLOAD_CHUNK_SIZE
@@ -188,17 +281,54 @@ async def _download_to_temp(
             with open(temp_file_name, "r+b") as file:
                 file.truncate(resume_bytes)
 
+    downloaded_bytes = resume_bytes
+    if resume_bytes > 0:
+        await _report_progress(progress, downloaded_bytes, media_size, progress_args)
+
     mode = "ab" if offset else "wb"
-    with open(temp_file_name, mode) as file:
-        async for chunk in client.get_file(
-            file_id_obj,
-            media_size,
-            0,
-            offset,
-            progress,
-            progress_args,
-        ):
-            file.write(chunk)
+    gen = None
+    if dc_key is not None:
+        _active_dc_downloads[dc_key] = _active_dc_downloads.get(dc_key, 0) + 1
+
+    try:
+        with open(temp_file_name, mode) as file:
+            # 传入 progress=None，避免部分 Pyrogram 版本在 offset>0 时从 0 上报导致进度条跳回
+            gen = client.get_file(
+                file_id_obj,
+                media_size,
+                0,
+                offset,
+                None,
+                (),
+            )
+            aiter = gen.__aiter__()
+            while True:
+                try:
+                    chunk = await asyncio.wait_for(
+                        aiter.__anext__(), timeout=DOWNLOAD_CHUNK_TIMEOUT
+                    )
+                except StopAsyncIteration:
+                    break
+                if not chunk:
+                    continue
+                file.write(chunk)
+                downloaded_bytes += len(chunk)
+                await _report_progress(
+                    progress, downloaded_bytes, media_size, progress_args
+                )
+            file.flush()
+    finally:
+        if gen is not None and hasattr(gen, "aclose"):
+            try:
+                await gen.aclose()
+            except Exception:
+                pass
+        if dc_key is not None:
+            remaining = _active_dc_downloads.get(dc_key, 1) - 1
+            if remaining <= 0:
+                _active_dc_downloads.pop(dc_key, None)
+            else:
+                _active_dc_downloads[dc_key] = remaining
 
     return temp_file_name
 
@@ -508,7 +638,9 @@ async def download_media(
 
     file_name: str = ""
     ui_file_name: str = ""
+    temp_file_name: str = ""
     media_type: str = ""
+    file_unique_id: str = ""
     task_start_time: float = time.time()
     media_size = 0
     _media = None
@@ -523,6 +655,7 @@ async def download_media(
             )
             media_type = _type
             media_size = getattr(_media, "file_size", 0) or 0
+            file_unique_id = getattr(_media, "file_unique_id", None) or ""
 
             ui_file_name = file_name
             if app.hide_file_name:
@@ -555,113 +688,255 @@ async def download_media(
             f"{_t('could not be downloaded due to following exception')}:\n[{e}].",
             exc_info=True,
         )
+        node.download_error[message.id] = f"{e.__class__.__name__}: {e}"
         return DownloadStatus.FailedDownload, None
     if _media is None:
         return DownloadStatus.SkipDownload, None
 
     message_id = message.id
+    part_file_name = _resolve_part_file_path(temp_file_name, file_unique_id)
+    active_key = file_unique_id or part_file_name
+    if active_key in _active_download_keys:
+        logger.info(
+            f"Message[{message_id}]: active download already running for {ui_file_name}, skipped."
+        )
+        return DownloadStatus.SkipDownload, None
+
+    _active_download_keys[active_key] = {
+        "chat_id": node.chat_id,
+        "message_id": message_id,
+        "task_id": node.task_id,
+    }
+
+    init_download_stat(
+        node.chat_id,
+        message_id,
+        media_size,
+        ui_file_name,
+        node.task_id,
+        down_byte=_get_file_size(part_file_name),
+        file_unique_id=file_unique_id,
+        start_time=task_start_time,
+    )
+
+    def _update_progress_failures(
+        before_size: int, cur_failures: int
+    ) -> Tuple[int, int]:
+        after_size = _get_file_size(part_file_name)
+        if after_size > before_size:
+            logger.info(
+                f"Message[{message.id}]: {_t('resume download')} "
+                f"{after_size}/{media_size}"
+            )
+            return after_size, 0
+        return after_size, cur_failures + 1
+
+    def _current_dc_id() -> Optional[int]:
+        cur_media = getattr(message, media_type, None) or _media
+        fid = getattr(cur_media, "file_id", None)
+        if not fid:
+            return None
+        try:
+            return getattr(FileId.decode(fid), "dc_id", None)
+        except Exception:
+            return None
 
     # 大文件下载：只要还在续传（文件在变大）就继续重试，避免一次超时直接判失败。
     # consecutive_failures 连续无进展失败次数，attempt 总尝试次数（防止死循环）。
     consecutive_failures = 0
     attempt = 0
+    last_error = ""
 
-    while (
-        consecutive_failures < DOWNLOAD_MAX_RETRY
-        and attempt < DOWNLOAD_MAX_ATTEMPT
-        and not node.is_stop_transmission
-    ):
-        attempt += 1
-        size_before = _get_file_size(temp_file_name)
-        try:
-            temp_download_path = await _download_to_temp(
-                client,
-                message,
-                media_type,
-                temp_file_name,
-                media_size,
-                update_download_status,
-                (
-                    message_id,
-                    ui_file_name,
-                    task_start_time,
-                    node,
+    try:
+        while (
+            consecutive_failures < DOWNLOAD_MAX_RETRY
+            and attempt < DOWNLOAD_MAX_ATTEMPT
+            and not node.is_stop_transmission
+        ):
+            attempt += 1
+            size_before = _get_file_size(part_file_name)
+            try:
+                temp_download_path = await _download_to_temp(
                     client,
-                ),
-            )
+                    message,
+                    media_type,
+                    part_file_name,
+                    media_size,
+                    update_download_status,
+                    (
+                        message_id,
+                        ui_file_name,
+                        task_start_time,
+                        node,
+                        client,
+                    ),
+                )
 
-            if not isinstance(temp_download_path, str) or not temp_download_path:
-                consecutive_failures += 1
+                if not isinstance(temp_download_path, str) or not temp_download_path:
+                    size_after, consecutive_failures = _update_progress_failures(
+                        size_before, consecutive_failures
+                    )
+                    last_error = (
+                        f"下载流中断({format_byte(size_after)}/{format_byte(media_size)})"
+                    )
+                    logger.warning(
+                        f"Message[{message.id}]: "
+                        f"{_t('download interrupted, retrying')} "
+                        f"({consecutive_failures}/{DOWNLOAD_MAX_RETRY})"
+                    )
+                    await _reset_media_session(client, _current_dc_id())
+                    await asyncio.sleep(_get_retry_delay(consecutive_failures))
+                    continue
+
+                if not _check_download_finish(
+                    media_size, temp_download_path, ui_file_name
+                ):
+                    # 尺寸不符：保留临时文件用于断点续传；比源文件还大说明文件损坏
+                    cur_size = _get_file_size(temp_download_path)
+                    if media_size and cur_size > media_size:
+                        _remove_file(temp_download_path)
+                        consecutive_failures += 1
+                        last_error = (
+                            f"文件大小异常({format_byte(cur_size)}>{format_byte(media_size)})"
+                        )
+                    else:
+                        size_after, consecutive_failures = _update_progress_failures(
+                            size_before, consecutive_failures
+                        )
+                        last_error = (
+                            f"传输中断({format_byte(size_after)}/{format_byte(media_size)})"
+                        )
+                    await _reset_media_session(client, _current_dc_id())
+                    await asyncio.sleep(_get_retry_delay(consecutive_failures))
+                    try:
+                        message = await fetch_message(client, message)
+                    except Exception as fetch_err:
+                        logger.warning(
+                            f"Message[{message.id}]: refetch error {fetch_err}"
+                        )
+                    continue
+
+                await asyncio.sleep(0.5)
+                _move_to_download_path(temp_download_path, file_name)
+                node.download_error.pop(message_id, None)
+                node.retry_messages.pop(message_id, None)
+                mark_download_status(
+                    node.chat_id,
+                    message_id,
+                    "success",
+                    down_byte=media_size or _get_file_size(file_name),
+                    total_size=media_size,
+                    file_name=ui_file_name,
+                    task_id=node.task_id,
+                    file_unique_id=file_unique_id,
+                )
+                return DownloadStatus.SuccessDownload, file_name
+            except pyrogram.errors.exceptions.bad_request_400.BadRequest as bad_err:
+                size_after, consecutive_failures = _update_progress_failures(
+                    size_before, consecutive_failures
+                )
+                last_error = f"文件引用过期({bad_err.__class__.__name__})"
+                logger.warning(
+                    f"Message[{message.id}]: {_t('file reference expired, refetching')}..."
+                )
+                await asyncio.sleep(_get_retry_delay(consecutive_failures))
+                try:
+                    message = await fetch_message(client, message)
+                except Exception as fetch_err:
+                    logger.warning(f"Message[{message.id}]: refetch error {fetch_err}")
+            except pyrogram.errors.exceptions.flood_420.FloodWait as wait_err:
+                last_error = f"触发流控等待 {wait_err.value}s"
+                logger.warning(f"Message[{message.id}]: FlowWait {wait_err.value}")
+                await asyncio.sleep(wait_err.value)
+            except (asyncio.TimeoutError, TimeoutError, ConnectionError, OSError) as e:
+                size_after, consecutive_failures = _update_progress_failures(
+                    size_before, consecutive_failures
+                )
+                last_error = f"网络超时/断开({e.__class__.__name__})"
                 logger.warning(
                     f"Message[{message.id}]: "
-                    f"{_t('download interrupted, retrying')} "
-                    f"({consecutive_failures}/{DOWNLOAD_MAX_RETRY})"
-                )
-                await asyncio.sleep(RETRY_TIME_OUT)
-                continue
-
-            if not _check_download_finish(media_size, temp_download_path, ui_file_name):
-                # 尺寸不符：保留临时文件，下一次从断点续传；比源文件还大说明文件已损坏
-                if _get_file_size(temp_download_path) > media_size:
-                    _remove_file(temp_download_path)
-                consecutive_failures += 1
-                await asyncio.sleep(RETRY_TIME_OUT)
-                message = await fetch_message(client, message)
-                continue
-
-            await asyncio.sleep(0.5)
-            _move_to_download_path(temp_download_path, file_name)
-            return DownloadStatus.SuccessDownload, file_name
-        except pyrogram.errors.exceptions.bad_request_400.BadRequest:
-            logger.warning(
-                f"Message[{message.id}]: {_t('file reference expired, refetching')}..."
-            )
-            await asyncio.sleep(RETRY_TIME_OUT)
-            message = await fetch_message(client, message)
-            consecutive_failures += 1
-        except pyrogram.errors.exceptions.flood_420.FloodWait as wait_err:
-            await asyncio.sleep(wait_err.value)
-            logger.warning(f"Message[{message.id}]: FlowWait {wait_err.value}")
-        except (asyncio.TimeoutError, TimeoutError, ConnectionError, OSError) as e:
-            # 请求超时/网络中断：pyrogram 会保留已写入的字节，下一次自动续传
-            size_after = _get_file_size(temp_file_name)
-            logger.warning(
-                f"Message[{message.id}]: "
-                f"{_t('download timeout or network error')}"
-                f"({e.__class__.__name__}), {_t('retrying after')} "
-                f"{RETRY_TIME_OUT} {_t('seconds')}, "
-                f"{size_after}/{media_size}"
-            )
-            await asyncio.sleep(RETRY_TIME_OUT)
-            try:
-                message = await fetch_message(client, message)
-            except Exception as fetch_err:
-                logger.warning(f"Message[{message.id}]: refetch error {fetch_err}")
-
-            if size_after > size_before:
-                # 有进展就清零连续失败计数，继续断点续传
-                logger.info(
-                    f"Message[{message.id}]: {_t('resume download')} "
+                    f"{_t('download timeout or network error')}"
+                    f"({e.__class__.__name__}), {_t('retrying after')} "
+                    f"{_get_retry_delay(consecutive_failures)} {_t('seconds')}, "
                     f"{size_after}/{media_size}"
                 )
-                consecutive_failures = 0
-            else:
-                consecutive_failures += 1
-        except Exception as e:
-            # pylint: disable = C0301
-            logger.error(
-                f"Message[{message.id}]: "
-                f"{_t('could not be downloaded due to following exception')}:\n[{e}].",
-                exc_info=True,
-            )
-            break
+                await _reset_media_session(client, _current_dc_id())
+                await asyncio.sleep(_get_retry_delay(consecutive_failures))
+                try:
+                    message = await fetch_message(client, message)
+                except Exception as fetch_err:
+                    logger.warning(f"Message[{message.id}]: refetch error {fetch_err}")
+            except Exception as e:
+                if _is_retryable_rpc_error(e):
+                    size_after, consecutive_failures = _update_progress_failures(
+                        size_before, consecutive_failures
+                    )
+                    last_error = f"Telegram 服务端临时错误({e.__class__.__name__})"
+                    logger.warning(
+                        f"Message[{message.id}]: retryable RPC error {e}, "
+                        f"retrying ({consecutive_failures}/{DOWNLOAD_MAX_RETRY})"
+                    )
+                    await _reset_media_session(client, _current_dc_id())
+                    await asyncio.sleep(_get_retry_delay(consecutive_failures))
+                    try:
+                        message = await fetch_message(client, message)
+                    except Exception as fetch_err:
+                        logger.warning(
+                            f"Message[{message.id}]: refetch error {fetch_err}"
+                        )
+                    continue
 
-    logger.error(
-        f"Message[{message.id}]: {_t('download failed')}, "
-        f"{_t('downloaded')} {_get_file_size(temp_file_name)}/{media_size}, "
-        f"{_t('file name')}: {ui_file_name}"
-    )
-    return DownloadStatus.FailedDownload, None
+                last_error = f"{e.__class__.__name__}: {e}"
+                logger.error(
+                    f"Message[{message.id}]: "
+                    f"{_t('could not be downloaded due to following exception')}:\n[{e}].",
+                    exc_info=True,
+                )
+                break
+
+        downloaded_bytes = _get_file_size(part_file_name)
+        if node.is_stop_transmission:
+            error_text = _t("Download Stopped")
+            node.download_error[message_id] = error_text
+            mark_download_status(
+                node.chat_id,
+                message_id,
+                "stopped",
+                error=error_text,
+                down_byte=downloaded_bytes,
+                total_size=media_size,
+                file_name=ui_file_name,
+                task_id=node.task_id,
+                file_unique_id=file_unique_id,
+            )
+        else:
+            error_text = last_error or _t("Download Failed")
+            node.download_error[message_id] = error_text
+            node.retry_messages[message_id] = {
+                "message": message,
+                "client": client,
+                "chat_id": node.chat_id,
+            }
+            mark_download_status(
+                node.chat_id,
+                message_id,
+                "failed",
+                error=error_text,
+                down_byte=downloaded_bytes,
+                total_size=media_size,
+                file_name=ui_file_name,
+                task_id=node.task_id,
+                file_unique_id=file_unique_id,
+            )
+
+        logger.error(
+            f"Message[{message.id}]: {_t('download failed')}, "
+            f"{_t('downloaded')} {downloaded_bytes}/{media_size}, "
+            f"{_t('file name')}: {ui_file_name}"
+        )
+        return DownloadStatus.FailedDownload, None
+    finally:
+        _active_download_keys.pop(active_key, None)
 
 
 def _load_config():

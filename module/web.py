@@ -11,8 +11,11 @@ import utils
 from module.app import Application
 from module.download_stat import (
     DownloadState,
+    clear_failed_downloads,
     get_download_result,
     get_download_state,
+    get_effective_item_speed,
+    get_record_status,
     get_total_download_speed,
     set_download_state,
 )
@@ -147,10 +150,17 @@ def index():
 @login_required
 def get_download_speed():
     """Get download speed"""
+    download_result = get_download_result()
+    failed_count = 0
+    for messages in list(download_result.values()):
+        for value in list(messages.values()):
+            if get_record_status(value) in ("failed", "stopped"):
+                failed_count += 1
     return jsonify(
         {
             "download_speed": format_byte(get_total_download_speed()) + "/s",
             "upload_speed": "0.00 B/s",
+            "failed_count": failed_count,
         }
     )
 
@@ -182,10 +192,13 @@ def get_app_version():
 @login_required
 def get_download_list():
     """get download list"""
-    if request.args.get("already_down") is None:
+    req_status = request.args.get("status")
+    already_down_arg = request.args.get("already_down")
+    if req_status is None and already_down_arg is None:
         return jsonify([])
 
-    already_down = request.args.get("already_down") == "true"
+    if req_status is None:
+        req_status = "success" if already_down_arg == "true" else "downloading"
 
     download_result = get_download_result()
     result = []
@@ -193,18 +206,26 @@ def get_download_list():
         for message_id, value in list(messages.items()):
             total_size = value.get("total_size") or 0
             down_byte = value.get("down_byte") or 0
+            item_status = get_record_status(value)
 
             # total_size 为 0 时不能做除法（会出现 ZeroDivisionError）
             if total_size > 0:
-                progress = round(down_byte / total_size * 100, 1)
-                is_already_down = down_byte >= total_size
+                progress = round(min(down_byte / total_size * 100, 100), 1)
             else:
                 progress = 0
-                is_already_down = False
 
-            if already_down and not is_already_down:
+            if req_status == "downloading" and item_status != "downloading":
+                continue
+            if req_status == "success" and item_status != "success":
+                continue
+            if req_status == "failed" and item_status not in ("failed", "stopped"):
                 continue
 
+            speed_bytes = (
+                get_effective_item_speed(value)
+                if item_status == "downloading"
+                else 0
+            )
             file_name = value.get("file_name") or ""
             result.append(
                 {
@@ -212,11 +233,21 @@ def get_download_list():
                     "id": message_id,
                     "filename": os.path.basename(file_name),
                     "total_size": format_byte(total_size),
+                    "downloaded_size": format_byte(down_byte),
                     "download_progress": progress,
-                    "download_speed": format_byte(value.get("download_speed") or 0)
-                    + "/s",
+                    "download_speed": format_byte(speed_bytes) + "/s",
                     "save_path": file_name.replace("\\", "/"),
+                    "status": item_status,
+                    "error": value.get("error") or "",
                 }
             )
 
     return jsonify(result)
+
+
+@_flask_app.route("/clear_failed_downloads", methods=["POST"])
+@login_required
+def web_clear_failed_downloads():
+    """Clear failed download records."""
+    cleared = clear_failed_downloads()
+    return jsonify({"cleared": cleared})

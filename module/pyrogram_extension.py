@@ -27,6 +27,7 @@ from pyrogram.file_id import (
     rle_decode,
 )
 from pyrogram.mime_types import mime_types
+from pyrogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 
 from module.app import (
     Application,
@@ -37,7 +38,11 @@ from module.app import (
     UploadProgressStat,
     UploadStatus,
 )
-from module.download_stat import get_download_result
+from module.download_stat import (
+    get_download_result,
+    get_effective_item_speed,
+    get_record_status,
+)
 from module.language import Language, _t
 from module.send_media_group_v2 import cache_media, send_media_group_v2
 from utils.format import (
@@ -1024,7 +1029,8 @@ async def report_bot_download_status(
     """
     node.stat(download_status)
     node.total_download_byte += download_size
-    await report_bot_status(client, node)
+    immediate = download_status is DownloadStatus.FailedDownload or node.is_finish()
+    await report_bot_status(client, node, immediate_reply=immediate)
 
 
 async def report_bot_forward_status(
@@ -1047,23 +1053,51 @@ async def report_bot_forward_status(
     await report_bot_status(client, node)
 
 
+_bot_edit_cooldown_until: float = 0.0
+
+
+def reset_bot_edit_cooldown():
+    """Reset bot edit cooldown timestamp (for tests)."""
+    # pylint: disable = W0603
+    global _bot_edit_cooldown_until
+    _bot_edit_cooldown_until = 0.0
+
+
 async def report_bot_status(
     client: pyrogram.Client,
     node: TaskNode,
     immediate_reply=False,
-):
-    """see _report_bot_status"""
+) -> bool:
+    """see _report_bot_status, returns True if synced/no-op, False if deferred."""
+    # pylint: disable = W0603
+    global _bot_edit_cooldown_until
     try:
         return await _report_bot_status(client, node, immediate_reply)
+    except pyrogram.errors.exceptions.flood_420.FloodWait as wait_err:
+        wait_seconds = max(int(getattr(wait_err, "value", 5) or 5), 1)
+        _bot_edit_cooldown_until = max(
+            _bot_edit_cooldown_until, time.time() + wait_seconds + 1
+        )
+        logger.warning(
+            f"Bot edit message hit FloodWait {wait_seconds}s, cooling down."
+        )
+        return False
     except Exception as e:
-        logger.debug(f"{e}")
+        err_name = e.__class__.__name__
+        err_msg = str(e)
+        if "MessageNotModified" in err_name or "MESSAGE_NOT_MODIFIED" in err_msg:
+            if node.is_finish():
+                node.final_reply_sent = True
+            return True
+        logger.warning(f"report_bot_status failed: {e}")
+        return False
 
 
 async def _report_bot_status(
     client: pyrogram.Client,
     node: TaskNode,
     immediate_reply=False,
-):
+) -> bool:
     """
     Sends a message with the current status of the download bot.
 
@@ -1073,10 +1107,13 @@ async def _report_bot_status(
         immediate_reply(bool): Immediate reply
 
     Returns:
-        None
+        bool: True if message is up-to-date/edited successfully, False if deferred.
     """
     if not node.reply_message_id or not node.bot:
-        return
+        return True
+
+    if time.time() < _bot_edit_cooldown_until:
+        return False
 
     if immediate_reply or node.can_reply():
         if node.upload_telegram_chat_id:
@@ -1113,30 +1150,77 @@ async def _report_bot_status(
 
         download_result_str = ""
         download_result = get_download_result()
-        if node.chat_id in download_result:
-            messages = download_result[node.chat_id]
-            for idx, value in messages.items():
-                task_id = value["task_id"]
-                if task_id != node.task_id or value["down_byte"] == value["total_size"]:
-                    continue
+        chat_records = download_result.get(node.chat_id, {})
+        for idx, value in list(chat_records.items()):
+            task_id = value.get("task_id")
+            if task_id != node.task_id:
+                continue
+            if get_record_status(value) != "downloading":
+                continue
+            if (
+                idx in node.download_status
+                and node.download_status[idx] is not DownloadStatus.Downloading
+            ):
+                continue
+            total_size = value.get("total_size") or 0
+            down_byte = value.get("down_byte") or 0
+            if total_size > 0 and down_byte >= total_size:
+                continue
 
-                temp_file_name = truncate_filename(
-                    os.path.basename(value["file_name"]), 10
-                )
-                progress = int(value["down_byte"] / value["total_size"] * 100)
-                download_result_str += (
-                    f" ├─ 🆔 {_t('Message ID')}: {idx}\n"
-                    f" │   ├─ 📁 : {temp_file_name}\n"
-                    f" │   ├─ 📏 : {format_byte(value['total_size'])}\n"
-                    f" │   ├─ ⏬ : {format_byte(value['download_speed'])}/s\n"
-                    f" │   └─ 📊 : [{create_progress_bar(progress)}]"
-                    f" ({progress}%)\n"
-                )
+            raw_file_name = value.get("file_name") or f"msg_{idx}"
+            temp_file_name = truncate_filename(os.path.basename(raw_file_name), 10)
+            progress = int(down_byte / total_size * 100) if total_size > 0 else 0
+            speed_bytes = get_effective_item_speed(value)
+            download_result_str += (
+                f" ├─ 🆔 {_t('Message ID')}: {idx}\n"
+                f" │   ├─ 📁 : {temp_file_name}\n"
+                f" │   ├─ 📏 : {format_byte(total_size)}\n"
+                f" │   ├─ ⏬ : {format_byte(speed_bytes)}/s\n"
+                f" │   └─ 📊 : [{create_progress_bar(progress)}]"
+                f" ({progress}%)\n"
+            )
 
-            if download_result_str:
-                download_result_str = (
-                    f"\n📥 {_t('Download Progresses')}:\n" + download_result_str
+        if download_result_str:
+            download_result_str = (
+                f"\n📥 {_t('Download Progresses')}:\n" + download_result_str
+            )
+
+        failed_detail_str = ""
+        failed_ids = [
+            msg_id
+            for msg_id, status in node.download_status.items()
+            if status is DownloadStatus.FailedDownload
+        ]
+        for idx in failed_ids:
+            rec = chat_records.get(idx, {})
+            raw_file_name = rec.get("file_name") or f"msg_{idx}"
+            temp_file_name = truncate_filename(os.path.basename(raw_file_name), 20)
+            total_size = rec.get("total_size") or 0
+            down_byte = rec.get("down_byte") or 0
+            progress_part = ""
+            if total_size > 0:
+                pct = int(min(down_byte / total_size * 100, 100))
+                progress_part = (
+                    f" ({format_byte(down_byte)}/{format_byte(total_size)}, {pct}%)"
                 )
+            reason = (
+                node.download_error.get(idx)
+                or rec.get("error")
+                or _t("Download Failed")
+            )
+            safe_reason = str(reason).replace("`", "'").replace("\n", " ").strip()
+            if len(safe_reason) > 120:
+                safe_reason = safe_reason[:117] + "..."
+            failed_detail_str += (
+                f" ├─ 🆔 {_t('Message ID')}: {idx}\n"
+                f" │   ├─ 📁 : {temp_file_name}{progress_part}\n"
+                f" │   └─ ❌ {_t('Reason')}: {safe_reason}\n"
+            )
+
+        if failed_detail_str:
+            failed_detail_str = (
+                f"\n❌ {_t('Failed Details')}:\n" + failed_detail_str
+            )
 
         upload_result_str = ""
         for idx, value in node.upload_stat_dict.items():
@@ -1157,10 +1241,22 @@ async def _report_bot_status(
         if upload_result_str:
             upload_result_str = f"\n📤 {_t('Upload Progresses')}:\n" + upload_result_str
 
+        if node.is_stop_transmission:
+            title_line = f"⏹️ {_t('Download Stopped')}"
+        elif node.is_finish():
+            if node.failed_download_task == 0:
+                title_line = f"✅ {_t('Download Finished')}: {format_byte(node.total_download_byte)}"
+            elif node.success_download_task == 0:
+                title_line = f"❌ {_t('Download Failed')}: {format_byte(node.total_download_byte)}"
+            else:
+                title_line = f"⚠️ {_t('Partial Failed')}: {format_byte(node.total_download_byte)}"
+        else:
+            title_line = f"📥 {_t('Downloading')}: {format_byte(node.total_download_byte)}"
+
         new_msg_str = (
             f"`\n"
             f"🆔 task id: {node.task_id}\n"
-            f"📥 {_t('Downloading')}: {format_byte(node.total_download_byte)}\n"
+            f"{title_line}\n"
             f"├─ 📁 {_t('Total')}: {node.total_download_task}\n"
             f"├─ ✅ {_t('Success')}: {node.success_download_task}\n"
             f"├─ ❌ {_t('Failed')}: {node.failed_download_task}\n"
@@ -1168,17 +1264,47 @@ async def _report_bot_status(
             f"{node.forward_msg_detail_str}"
             f"{upload_msg_detail_str}"
             f"{upload_result_str}"
-            f"{download_result_str}\n`"
+            f"{download_result_str}"
+            f"{failed_detail_str}\n`"
         )
 
-        if new_msg_str != node.last_edit_msg:
-            node.last_edit_msg = new_msg_str
+        reply_markup = None
+        if (
+            node.is_finish()
+            and node.failed_download_task > 0
+            and not node.is_stop_transmission
+            and node.retry_messages
+        ):
+            reply_markup = InlineKeyboardMarkup(
+                [
+                    [
+                        InlineKeyboardButton(
+                            f"🔄 {_t('Retry Download')}",
+                            callback_data=f"retry_download {node.task_id}",
+                        )
+                    ]
+                ]
+            )
+
+        if (
+            new_msg_str != node.last_edit_msg
+            or bool(reply_markup) != node.last_edit_has_markup
+        ):
             await client.edit_message_text(
                 node.from_user_id,
                 node.reply_message_id,
                 new_msg_str,
                 parse_mode=pyrogram.enums.ParseMode.MARKDOWN,
+                reply_markup=reply_markup,
             )
+            node.last_edit_msg = new_msg_str
+            node.last_edit_has_markup = bool(reply_markup)
+
+        if node.is_finish():
+            node.final_reply_sent = True
+        return True
+
+    return False
 
 
 def set_max_concurrent_transmissions(
